@@ -433,6 +433,146 @@ impl BatchSpanProcessor {
         }
     }
 
+    /// Creates a new instance of `BatchSpanProcessor`.
+    pub fn new_with_setup<E>(
+        mut exporter: E,
+        config: BatchConfig,
+        setup: impl FnOnce() + Send + Sync + 'static,
+        //max_queue_size: usize,
+        //scheduled_delay: Duration,
+        //shutdown_timeout: Duration,
+    ) -> Self
+    where
+        E: SpanExporter + Send + 'static,
+    {
+        let (span_sender, span_receiver) = sync_channel::<SpanData>(config.max_queue_size);
+        let (message_sender, message_receiver) = sync_channel::<BatchMessage>(64); // Is this a reasonable bound?
+        let max_queue_size = config.max_queue_size;
+        let max_export_batch_size = config.max_export_batch_size;
+        let current_batch_size = Arc::new(AtomicUsize::new(0));
+        let current_batch_size_for_thread = current_batch_size.clone();
+
+        let handle = thread::Builder::new()
+            .name("OpenTelemetry.Traces.BatchProcessor".to_string())
+            .spawn(move || {
+                setup();
+                let _suppress_guard = Context::enter_telemetry_suppressed_scope();
+                otel_debug!(
+                    name: "BatchSpanProcessor.ThreadStarted",
+                    interval_in_millisecs = config.scheduled_delay.as_millis(),
+                    max_export_batch_size = config.max_export_batch_size,
+                    max_queue_size = config.max_queue_size,
+                );
+                let mut spans = Vec::with_capacity(config.max_export_batch_size);
+                let mut last_export_time = Instant::now();
+                let current_batch_size = current_batch_size_for_thread;
+                loop {
+                    let remaining_time_option = config
+                        .scheduled_delay
+                        .checked_sub(last_export_time.elapsed());
+                    let remaining_time = match remaining_time_option {
+                        Some(remaining_time) => remaining_time,
+                        None => config.scheduled_delay,
+                    };
+                    match message_receiver.recv_timeout(remaining_time) {
+                        Ok(message) => match message {
+                            BatchMessage::ExportSpan(export_span_message_sent) => {
+                                // Reset the export span message sent flag now it has has been processed.
+                                export_span_message_sent.store(false, Ordering::Relaxed);
+                                otel_debug!(
+                                    name: "BatchSpanProcessor.ExportingDueToBatchSize",
+                                );
+                                let _ = Self::get_spans_and_export(
+                                    &span_receiver,
+                                    &exporter,
+                                    &mut spans,
+                                    &mut last_export_time,
+                                    &current_batch_size,
+                                    &config,
+                                );
+                            }
+                            BatchMessage::ForceFlush(sender) => {
+                                otel_debug!(name: "BatchSpanProcessor.ExportingDueToForceFlush");
+                                let result = Self::get_spans_and_export(
+                                    &span_receiver,
+                                    &exporter,
+                                    &mut spans,
+                                    &mut last_export_time,
+                                    &current_batch_size,
+                                    &config,
+                                );
+                                let _ = sender.send(result);
+                            }
+                            BatchMessage::Shutdown(sender) => {
+                                otel_debug!(name: "BatchSpanProcessor.ExportingDueToShutdown");
+                                let result = Self::get_spans_and_export(
+                                    &span_receiver,
+                                    &exporter,
+                                    &mut spans,
+                                    &mut last_export_time,
+                                    &current_batch_size,
+                                    &config,
+                                );
+                                let _ = exporter.shutdown();
+                                let _ = sender.send(result);
+
+                                otel_debug!(
+                                    name: "BatchSpanProcessor.ThreadExiting",
+                                    reason = "ShutdownRequested"
+                                );
+                                //
+                                // break out the loop and return from the current background thread.
+                                //
+                                break;
+                            }
+                            BatchMessage::SetResource(resource) => {
+                                exporter.set_resource(&resource);
+                            }
+                        },
+                        Err(RecvTimeoutError::Timeout) => {
+                            otel_debug!(
+                                name: "BatchSpanProcessor.ExportingDueToTimer",
+                            );
+
+                            let _ = Self::get_spans_and_export(
+                                &span_receiver,
+                                &exporter,
+                                &mut spans,
+                                &mut last_export_time,
+                                &current_batch_size,
+                                &config,
+                            );
+                        }
+                        Err(RecvTimeoutError::Disconnected) => {
+                            // Channel disconnected, only thing to do is break
+                            // out (i.e exit the thread)
+                            otel_debug!(
+                                name: "BatchSpanProcessor.ThreadExiting",
+                                reason = "MessageSenderDisconnected"
+                            );
+                            break;
+                        }
+                    }
+                }
+                otel_debug!(
+                    name: "BatchSpanProcessor.ThreadStopped"
+                );
+            })
+            .expect("Failed to spawn thread"); //TODO: Handle thread spawn failure
+
+        Self {
+            span_sender,
+            message_sender,
+            handle: Mutex::new(Some(handle)),
+            forceflush_timeout: Duration::from_secs(5), // TODO: make this configurable
+            dropped_spans_count: AtomicUsize::new(0),
+            max_queue_size,
+            export_span_message_sent: Arc::new(AtomicBool::new(false)),
+            current_batch_size,
+            max_export_batch_size,
+        }
+    }
+
     /// builder
     pub fn builder<E>(exporter: E) -> BatchSpanProcessorBuilder<E>
     where
@@ -724,6 +864,14 @@ where
     /// Build a new instance of `BatchSpanProcessor`.
     pub fn build(self) -> BatchSpanProcessor {
         BatchSpanProcessor::new(self.exporter, self.config)
+    }
+
+    /// Build a new instance of `BatchSpanProcessor`.
+    pub fn build_with_setup(
+        self,
+        setup: impl FnOnce() + Send + Sync + 'static,
+    ) -> BatchSpanProcessor {
+        BatchSpanProcessor::new_with_setup(self.exporter, self.config, setup)
     }
 }
 

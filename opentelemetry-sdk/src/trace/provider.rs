@@ -336,6 +336,26 @@ impl TracerProviderBuilder {
         self.with_span_processor(batch)
     }
 
+    /// Adds a [BatchSpanProcessor] with the configured exporter to the pipeline.
+    ///
+    /// # Arguments
+    ///
+    /// * `exporter` - The exporter to be used by the BatchSpanProcessor.
+    ///
+    /// # Returns
+    ///
+    /// A new `Builder` instance with the BatchSpanProcessor added to the pipeline.
+    ///
+    /// Processors are invoked in the order they are added.
+    pub fn with_batch_exporter_with_setup<T: SpanExporter + 'static>(
+        self,
+        exporter: T,
+        setup: impl FnOnce() + Send + Sync + 'static,
+    ) -> Self {
+        let batch = BatchSpanProcessor::builder(exporter).build_with_setup(setup);
+        self.with_span_processor(batch)
+    }
+
     /// Adds a custom [SpanProcessor] to the pipeline.
     ///
     /// # Arguments

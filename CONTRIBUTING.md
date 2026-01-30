@@ -26,6 +26,19 @@ on how to become a
 and
 [**Maintainer**](https://github.com/open-telemetry/community/blob/main/guides/contributor/membership.md#maintainer).
 
+# Contributing
+
+This repository is a fork of upstream OpenTelemetry Rust.
+
+## Before you open a PR
+- Confirm the change is relevant to Kalshi’s fork.
+- Keep PRs minimal and well-scoped.
+- Include tests or explain why tests are not applicable.
+
+## Notes
+- Prefer small, reviewable commits.
+- Avoid large refactors unless explicitly requested.
+
 ## Pull Requests
 
 ### Prerequisites
